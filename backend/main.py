@@ -1,10 +1,13 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 import yfinance as yf
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
 from typing import Optional
+import os
 
 app = FastAPI(title="Stock/ETF Dashboard API")
 
@@ -354,3 +357,19 @@ def search_ticker(q: str):
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+# --- Serve React frontend in production ---
+# The built frontend files are expected at ../frontend/dist
+_STATIC_DIR = os.path.join(os.path.dirname(__file__), "..", "frontend", "dist")
+
+if os.path.isdir(_STATIC_DIR):
+    app.mount("/assets", StaticFiles(directory=os.path.join(_STATIC_DIR, "assets")), name="assets")
+
+    @app.get("/{full_path:path}")
+    def serve_spa(full_path: str):
+        """Catch-all: serve index.html for any non-API route (SPA routing)."""
+        index = os.path.join(_STATIC_DIR, "index.html")
+        if os.path.isfile(index):
+            return FileResponse(index)
+        return {"error": "Frontend not built. Run: cd frontend && npm run build"}
