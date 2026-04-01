@@ -6,9 +6,12 @@ RUN npm install
 COPY frontend/ .
 RUN npm run build
 
-# ---- Stage 2: Python backend + built frontend ----
+# ---- Stage 2: Python backend + Stockfish + built frontend ----
 FROM python:3.12-slim
 WORKDIR /app
+
+# Install Stockfish chess engine
+RUN apt-get update && apt-get install -y --no-install-recommends stockfish && rm -rf /var/lib/apt/lists/*
 
 # Install Python deps
 COPY backend/requirements.txt ./

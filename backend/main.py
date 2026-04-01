@@ -2,14 +2,16 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
-import yfinance as yf
-import pandas as pd
-import numpy as np
-from datetime import datetime, timedelta
-from typing import Optional
+import chess
+import chess.engine
+import uuid
 import os
+import math
+import shutil
+from typing import Optional, Dict
+from pydantic import BaseModel
 
-app = FastAPI(title="Stock/ETF Dashboard API")
+app = FastAPI(title="Chess Move Analyzer API")
 
 app.add_middleware(
     CORSMiddleware,
@@ -18,349 +20,297 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# In-memory game storage
+games: Dict[str, Dict] = {}
 
-def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
-    delta = series.diff()
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-    avg_gain = gain.ewm(com=period - 1, min_periods=period).mean()
-    avg_loss = loss.ewm(com=period - 1, min_periods=period).mean()
-    rs = avg_gain / avg_loss.replace(0, np.nan)
-    return 100 - (100 / (1 + rs))
-
-
-def compute_macd(series: pd.Series, fast=12, slow=26, signal=9):
-    ema_fast = series.ewm(span=fast, adjust=False).mean()
-    ema_slow = series.ewm(span=slow, adjust=False).mean()
-    macd_line = ema_fast - ema_slow
-    signal_line = macd_line.ewm(span=signal, adjust=False).mean()
-    histogram = macd_line - signal_line
-    return macd_line, signal_line, histogram
+# Locate Stockfish binary
+STOCKFISH_PATH = shutil.which("stockfish")
+if STOCKFISH_PATH is None:
+    for _p in ["/usr/bin/stockfish", "/usr/local/bin/stockfish", "/opt/homebrew/bin/stockfish"]:
+        if os.path.exists(_p):
+            STOCKFISH_PATH = _p
+            break
 
 
-def compute_bollinger(series: pd.Series, period=20, std_dev=2):
-    sma = series.rolling(period).mean()
-    std = series.rolling(period).std()
-    upper = sma + std_dev * std
-    lower = sma - std_dev * std
-    return upper, sma, lower
+# ---------------------------------------------------------------------------
+# Evaluation helpers
+# ---------------------------------------------------------------------------
+
+def cp_to_win_prob(cp: float) -> float:
+    """Convert centipawn score to white win probability [0, 1]."""
+    return 1.0 / (1.0 + math.exp(-cp / 400.0 * math.log(10.0)))
 
 
-def compute_atr(high, low, close, period=14):
-    tr1 = high - low
-    tr2 = (high - close.shift()).abs()
-    tr3 = (low - close.shift()).abs()
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-    return tr.ewm(com=period - 1, min_periods=period).mean()
+def material_score(board: chess.Board) -> int:
+    """Basic material count in centipawns (positive = white ahead)."""
+    VALUES = {
+        chess.PAWN: 100, chess.KNIGHT: 320, chess.BISHOP: 330,
+        chess.ROOK: 500, chess.QUEEN: 900, chess.KING: 0,
+    }
+    score = 0
+    for pt, val in VALUES.items():
+        score += len(board.pieces(pt, chess.WHITE)) * val
+        score -= len(board.pieces(pt, chess.BLACK)) * val
+    return score
 
 
-def compute_signal(latest: dict) -> dict:
-    """
-    Composite signal score from -10 to +10.
-    Returns direction, strength label, score, and per-indicator breakdown.
-    """
-    score = 0.0
-    breakdown = []
+def _best_move_by_material(board: chess.Board) -> Optional[chess.Move]:
+    """1-ply material search fallback when Stockfish is unavailable."""
+    best_move = None
+    best_score = float("-inf") if board.turn == chess.WHITE else float("inf")
+    for move in board.legal_moves:
+        board.push(move)
+        score = material_score(board)
+        board.pop()
+        if board.turn == chess.WHITE and score > best_score:
+            best_score, best_move = score, move
+        elif board.turn == chess.BLACK and score < best_score:
+            best_score, best_move = score, move
+    return best_move
 
-    price = latest.get("price")
-    sma50 = latest.get("sma50")
-    sma200 = latest.get("sma200")
-    ema20 = latest.get("ema20")
-    rsi = latest.get("rsi")
-    macd = latest.get("macd")
-    macd_signal = latest.get("macd_signal")
-    vol = latest.get("volume")
-    vol_sma20 = latest.get("volume_sma20")
-    bb_upper = latest.get("bb_upper")
-    bb_lower = latest.get("bb_lower")
-    bb_mid = latest.get("bb_mid")
 
-    # --- Trend: SMA Cross (±2) ---
-    if sma50 and sma200:
-        if sma50 > sma200:
-            score += 2
-            breakdown.append({"name": "Golden Cross (SMA50>SMA200)", "value": +2, "signal": "bullish"})
+def analyze_position(board: chess.Board, time_limit: float = 0.15) -> dict:
+    """Return analysis dict. Uses Stockfish if available, else material eval."""
+    if board.is_game_over():
+        result = board.result()
+        if result == "1-0":
+            wp = 100.0
+        elif result == "0-1":
+            wp = 0.0
         else:
-            score -= 2
-            breakdown.append({"name": "Death Cross (SMA50<SMA200)", "value": -2, "signal": "bearish"})
+            wp = 50.0
+        return {
+            "best_move_uci": None, "best_move_san": None,
+            "evaluation": 0, "mate_in": None,
+            "win_probability_white": wp,
+            "win_probability_black": round(100.0 - wp, 1),
+            "candidates": [], "engine": "game_over",
+        }
 
-    # --- Trend: Price vs SMA50 (±1) ---
-    if price and sma50:
-        if price > sma50:
-            score += 1
-            breakdown.append({"name": "Price > SMA50", "value": +1, "signal": "bullish"})
-        else:
-            score -= 1
-            breakdown.append({"name": "Price < SMA50", "value": -1, "signal": "bearish"})
+    if STOCKFISH_PATH:
+        try:
+            with chess.engine.SimpleEngine.popen_uci(STOCKFISH_PATH) as engine:
+                result = engine.analyse(
+                    board,
+                    chess.engine.Limit(time=time_limit),
+                    multipv=3,
+                )
+                items = result if isinstance(result, list) else [result]
+                main = items[0]
 
-    # --- Trend: Price vs SMA200 (±1) ---
-    if price and sma200:
-        if price > sma200:
-            score += 1
-            breakdown.append({"name": "Price > SMA200", "value": +1, "signal": "bullish"})
-        else:
-            score -= 1
-            breakdown.append({"name": "Price < SMA200", "value": -1, "signal": "bearish"})
+                score_obj = main["score"].white()
+                pv = main.get("pv", [])
+                best_move = pv[0] if pv else None
 
-    # --- Trend: Price vs EMA20 (±1) ---
-    if price and ema20:
-        if price > ema20:
-            score += 1
-            breakdown.append({"name": "Price > EMA20", "value": +1, "signal": "bullish"})
-        else:
-            score -= 1
-            breakdown.append({"name": "Price < EMA20", "value": -1, "signal": "bearish"})
+                if score_obj.is_mate():
+                    mate_in = score_obj.mate()
+                    cp = 10000 if mate_in > 0 else -10000
+                else:
+                    mate_in = None
+                    cp = score_obj.score(mate_score=10000)
 
-    # --- Momentum: RSI (±1.5) ---
-    if rsi is not None:
-        if rsi >= 70:
-            score += 0.5
-            breakdown.append({"name": f"RSI Overbought ({rsi:.1f})", "value": +0.5, "signal": "neutral"})
-        elif rsi >= 55:
-            score += 1.5
-            breakdown.append({"name": f"RSI Bullish Zone ({rsi:.1f})", "value": +1.5, "signal": "bullish"})
-        elif rsi >= 45:
-            score += 0
-            breakdown.append({"name": f"RSI Neutral ({rsi:.1f})", "value": 0, "signal": "neutral"})
-        elif rsi >= 30:
-            score -= 1.5
-            breakdown.append({"name": f"RSI Bearish Zone ({rsi:.1f})", "value": -1.5, "signal": "bearish"})
-        else:
-            score -= 0.5
-            breakdown.append({"name": f"RSI Oversold ({rsi:.1f})", "value": -0.5, "signal": "neutral"})
+                candidates = []
+                for item in items:
+                    mv_list = item.get("pv", [])
+                    if mv_list:
+                        mv = mv_list[0]
+                        s = item["score"].white()
+                        cv = (10000 if s.mate() and s.mate() > 0 else -10000) if s.is_mate() else s.score(mate_score=10000)
+                        candidates.append({
+                            "move": mv.uci(),
+                            "san": board.san(mv),
+                            "evaluation": cv,
+                        })
 
-    # --- Momentum: MACD vs Signal (±1) ---
-    if macd is not None and macd_signal is not None:
-        if macd > macd_signal:
-            score += 1
-            breakdown.append({"name": "MACD > Signal Line", "value": +1, "signal": "bullish"})
-        else:
-            score -= 1
-            breakdown.append({"name": "MACD < Signal Line", "value": -1, "signal": "bearish"})
+                wp = cp_to_win_prob(cp)
+                return {
+                    "best_move_uci": best_move.uci() if best_move else None,
+                    "best_move_san": board.san(best_move) if best_move else None,
+                    "evaluation": cp,
+                    "mate_in": mate_in,
+                    "win_probability_white": round(wp * 100, 1),
+                    "win_probability_black": round((1 - wp) * 100, 1),
+                    "candidates": candidates,
+                    "engine": "stockfish",
+                }
+        except Exception:
+            pass  # fall through to basic eval
 
-    # --- Momentum: MACD vs Zero (±0.5) ---
-    if macd is not None:
-        if macd > 0:
-            score += 0.5
-            breakdown.append({"name": "MACD Above Zero", "value": +0.5, "signal": "bullish"})
-        else:
-            score -= 0.5
-            breakdown.append({"name": "MACD Below Zero", "value": -0.5, "signal": "bearish"})
-
-    # --- Volume Confirmation (±1) ---
-    if vol and vol_sma20:
-        if vol > vol_sma20:
-            score += 1
-            breakdown.append({"name": "Volume Above Average", "value": +1, "signal": "bullish"})
-        else:
-            score -= 1
-            breakdown.append({"name": "Volume Below Average", "value": -1, "signal": "bearish"})
-
-    # --- Bollinger Bands position (±0.5) ---
-    if price and bb_upper and bb_lower and bb_mid:
-        bb_range = bb_upper - bb_lower
-        if bb_range > 0:
-            pct_b = (price - bb_lower) / bb_range  # 0 = lower band, 1 = upper band
-            if pct_b > 0.8:
-                score += 0.5
-                breakdown.append({"name": f"Price Near Upper BB (%B={pct_b:.2f})", "value": +0.5, "signal": "bullish"})
-            elif pct_b > 0.5:
-                score += 0.25
-                breakdown.append({"name": f"Price Above BB Mid (%B={pct_b:.2f})", "value": +0.25, "signal": "bullish"})
-            elif pct_b > 0.2:
-                score -= 0.25
-                breakdown.append({"name": f"Price Below BB Mid (%B={pct_b:.2f})", "value": -0.25, "signal": "bearish"})
-            else:
-                score -= 0.5
-                breakdown.append({"name": f"Price Near Lower BB (%B={pct_b:.2f})", "value": -0.5, "signal": "bearish"})
-
-    # Max possible score ≈ 10, min ≈ -10
-    max_score = 10.0
-    normalized = max(-1.0, min(1.0, score / max_score))
-    pct = round(normalized * 100, 1)
-
-    if pct >= 50:
-        direction = "Bullish"
-        strength = "Strong"
-    elif pct >= 20:
-        direction = "Bullish"
-        strength = "Moderate"
-    elif pct >= 5:
-        direction = "Bullish"
-        strength = "Weak"
-    elif pct > -5:
-        direction = "Neutral"
-        strength = "—"
-    elif pct > -20:
-        direction = "Bearish"
-        strength = "Weak"
-    elif pct > -50:
-        direction = "Bearish"
-        strength = "Moderate"
-    else:
-        direction = "Bearish"
-        strength = "Strong"
-
+    # --- Fallback ---
+    cp = material_score(board)
+    best_move = _best_move_by_material(board)
+    wp = cp_to_win_prob(cp)
     return {
-        "score": round(score, 2),
-        "score_pct": pct,
-        "direction": direction,
-        "strength": strength,
-        "breakdown": breakdown,
+        "best_move_uci": best_move.uci() if best_move else None,
+        "best_move_san": board.san(best_move) if best_move else None,
+        "evaluation": cp,
+        "mate_in": None,
+        "win_probability_white": round(wp * 100, 1),
+        "win_probability_black": round((1 - wp) * 100, 1),
+        "candidates": [],
+        "engine": "material",
     }
 
 
-@app.get("/api/quote/{ticker}")
-def get_quote(ticker: str, period: str = "6mo"):
-    """
-    Returns OHLCV history + technical indicators for a ticker.
-    period options: 1mo, 3mo, 6mo, 1y, 2y, 5y
-    """
-    ticker = ticker.upper().strip()
-    valid_periods = {"1mo", "3mo", "6mo", "1y", "2y", "5y"}
-    if period not in valid_periods:
-        period = "6mo"
+# ---------------------------------------------------------------------------
+# Game state helpers
+# ---------------------------------------------------------------------------
 
+def _game_response(game_id: str) -> dict:
+    game = games[game_id]
+    board: chess.Board = game["board"]
+    analysis = analyze_position(board)
+
+    # King square for check highlight
+    king_sq = None
+    if board.is_check():
+        king_sq = chess.square_name(board.king(board.turn))
+
+    return {
+        "game_id": game_id,
+        "fen": board.fen(),
+        "turn": "white" if board.turn == chess.WHITE else "black",
+        "fullmove_number": board.fullmove_number,
+        "move_history": game["move_history"],
+        "is_check": board.is_check(),
+        "is_checkmate": board.is_checkmate(),
+        "is_stalemate": board.is_stalemate(),
+        "is_insufficient_material": board.is_insufficient_material(),
+        "is_game_over": board.is_game_over(),
+        "result": board.result() if board.is_game_over() else None,
+        "king_square": king_sq,
+        "analysis": analysis,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
+class MoveRequest(BaseModel):
+    move: str  # UCI (e.g. "e2e4") or SAN (e.g. "e4", "Nf3", "O-O")
+
+
+@app.post("/api/chess/game")
+def new_game():
+    game_id = str(uuid.uuid4())
+    games[game_id] = {"board": chess.Board(), "move_history": []}
+    return _game_response(game_id)
+
+
+@app.get("/api/chess/game/{game_id}")
+def get_game(game_id: str):
+    if game_id not in games:
+        raise HTTPException(status_code=404, detail="Game not found")
+    return _game_response(game_id)
+
+
+@app.post("/api/chess/game/{game_id}/move")
+def make_move(game_id: str, request: MoveRequest):
+    if game_id not in games:
+        raise HTTPException(status_code=404, detail="Game not found")
+
+    game = games[game_id]
+    board: chess.Board = game["board"]
+
+    if board.is_game_over():
+        raise HTTPException(status_code=400, detail="Game is already over")
+
+    move_str = request.move.strip()
+    move: Optional[chess.Move] = None
+
+    # Try UCI first
     try:
-        tkr = yf.Ticker(ticker)
-        # Fetch enough history for SMA200 (needs ~200 trading days + requested period)
-        hist = tkr.history(period="2y")
+        candidate = chess.Move.from_uci(move_str)
+        # Handle pawn promotion: default to queen if not specified
+        piece = board.piece_at(candidate.from_square)
+        if (
+            piece
+            and piece.piece_type == chess.PAWN
+            and chess.square_rank(candidate.to_square) in (0, 7)
+            and candidate.promotion is None
+        ):
+            candidate = chess.Move(candidate.from_square, candidate.to_square, promotion=chess.QUEEN)
+        if candidate in board.legal_moves:
+            move = candidate
+    except Exception:
+        pass
 
-        if hist.empty:
-            raise HTTPException(status_code=404, detail=f"No data found for ticker '{ticker}'")
-
-        close = hist["Close"]
-        high = hist["High"]
-        low = hist["Low"]
-        volume = hist["Volume"]
-
-        # --- Indicators ---
-        sma20 = close.rolling(20).mean()
-        sma50 = close.rolling(50).mean()
-        sma200 = close.rolling(200).mean()
-        ema20 = close.ewm(span=20, adjust=False).mean()
-
-        rsi = compute_rsi(close, 14)
-        macd_line, macd_signal, macd_hist = compute_macd(close)
-        bb_upper, bb_mid, bb_lower = compute_bollinger(close, 20)
-        atr = compute_atr(high, low, close, 14)
-        vol_sma20 = volume.rolling(20).mean()
-
-        # Trim to requested period
-        period_map = {"1mo": 21, "3mo": 63, "6mo": 126, "1y": 252, "2y": 504, "5y": 1260}
-        n = period_map.get(period, 126)
-        idx = hist.index[-n:]
-
-        def safe_list(series):
-            return [None if pd.isna(v) else round(float(v), 4) for v in series.reindex(idx)]
-
-        def fmt_date(ts):
-            return ts.strftime("%Y-%m-%d")
-
-        dates = [fmt_date(d) for d in idx]
-
-        # Latest values for signal
-        def last(series):
-            v = series.iloc[-1]
-            return None if pd.isna(v) else float(v)
-
-        latest = {
-            "price": last(close),
-            "sma20": last(sma20),
-            "sma50": last(sma50),
-            "sma200": last(sma200),
-            "ema20": last(ema20),
-            "rsi": last(rsi),
-            "macd": last(macd_line),
-            "macd_signal": last(macd_signal),
-            "volume": last(volume),
-            "volume_sma20": last(vol_sma20),
-            "bb_upper": last(bb_upper),
-            "bb_mid": last(bb_mid),
-            "bb_lower": last(bb_lower),
-            "atr": last(atr),
-        }
-
-        signal = compute_signal(latest)
-
-        info = tkr.fast_info
-        name = ticker
+    # Try SAN
+    if move is None:
         try:
-            name = tkr.info.get("shortName", ticker)
+            move = board.parse_san(move_str)
         except Exception:
             pass
 
-        prev_close = float(close.iloc[-2]) if len(close) >= 2 else latest["price"]
-        change = latest["price"] - prev_close
-        change_pct = (change / prev_close * 100) if prev_close else 0
+    if move is None:
+        raise HTTPException(status_code=400, detail=f"Illegal or invalid move: {move_str}")
 
-        return {
-            "ticker": ticker,
-            "name": name,
-            "price": round(latest["price"], 2),
-            "change": round(change, 2),
-            "change_pct": round(change_pct, 2),
-            "currency": getattr(info, "currency", "USD"),
-            "dates": dates,
-            "ohlcv": {
-                "open": safe_list(hist["Open"].reindex(idx)),
-                "high": safe_list(high.reindex(idx)),
-                "low": safe_list(low.reindex(idx)),
-                "close": safe_list(close.reindex(idx)),
-                "volume": [None if pd.isna(v) else int(v) for v in volume.reindex(idx)],
-            },
-            "indicators": {
-                "sma20": safe_list(sma20),
-                "sma50": safe_list(sma50),
-                "sma200": safe_list(sma200),
-                "ema20": safe_list(ema20),
-                "rsi": safe_list(rsi),
-                "macd": safe_list(macd_line),
-                "macd_signal": safe_list(macd_signal),
-                "macd_histogram": safe_list(macd_hist),
-                "bb_upper": safe_list(bb_upper),
-                "bb_mid": safe_list(bb_mid),
-                "bb_lower": safe_list(bb_lower),
-                "volume_sma20": [None if pd.isna(v) else round(float(v), 0) for v in vol_sma20.reindex(idx)],
-                "atr": safe_list(atr),
-            },
-            "latest": {k: (round(v, 4) if v is not None else None) for k, v in latest.items()},
-            "signal": signal,
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    san = board.san(move)
+    color = "white" if board.turn == chess.WHITE else "black"
+    move_number = board.fullmove_number
+
+    board.push(move)
+
+    game["move_history"].append({
+        "move_number": move_number,
+        "color": color,
+        "uci": move.uci(),
+        "san": san,
+    })
+
+    return _game_response(game_id)
 
 
-@app.get("/api/search")
-def search_ticker(q: str):
-    """Basic ticker search via yfinance."""
-    if not q or len(q) < 1:
-        return {"results": []}
-    try:
-        results = yf.Search(q, max_results=8)
-        quotes = results.quotes if results.quotes else []
-        out = []
-        for item in quotes:
-            out.append({
-                "symbol": item.get("symbol", ""),
-                "name": item.get("shortname") or item.get("longname") or item.get("symbol", ""),
-                "type": item.get("quoteType", ""),
-                "exchange": item.get("exchange", ""),
-            })
-        return {"results": out}
-    except Exception as e:
-        return {"results": [], "error": str(e)}
+@app.post("/api/chess/game/{game_id}/undo")
+def undo_move(game_id: str):
+    if game_id not in games:
+        raise HTTPException(status_code=404, detail="Game not found")
+
+    game = games[game_id]
+    board: chess.Board = game["board"]
+
+    if not board.move_stack:
+        raise HTTPException(status_code=400, detail="No moves to undo")
+
+    board.pop()
+    if game["move_history"]:
+        game["move_history"].pop()
+
+    return _game_response(game_id)
+
+
+@app.get("/api/chess/game/{game_id}/legal-moves")
+def legal_moves(game_id: str, from_square: Optional[str] = None):
+    if game_id not in games:
+        raise HTTPException(status_code=404, detail="Game not found")
+
+    board: chess.Board = games[game_id]["board"]
+
+    if from_square:
+        try:
+            sq = chess.parse_square(from_square)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid square name")
+
+        destinations = list({
+            chess.square_name(m.to_square)
+            for m in board.legal_moves
+            if m.from_square == sq
+        })
+        return {"from": from_square, "destinations": destinations}
+
+    return {"moves": [m.uci() for m in board.legal_moves]}
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "stockfish_available": STOCKFISH_PATH is not None}
 
 
-# --- Serve React frontend in production ---
-# The built frontend files are expected at ../frontend/dist
+# ---------------------------------------------------------------------------
+# Serve built React frontend
+# ---------------------------------------------------------------------------
 _STATIC_DIR = os.path.join(os.path.dirname(__file__), "..", "frontend", "dist")
 
 if os.path.isdir(_STATIC_DIR):
@@ -368,7 +318,6 @@ if os.path.isdir(_STATIC_DIR):
 
     @app.get("/{full_path:path}")
     def serve_spa(full_path: str):
-        """Catch-all: serve index.html for any non-API route (SPA routing)."""
         index = os.path.join(_STATIC_DIR, "index.html")
         if os.path.isfile(index):
             return FileResponse(index)
