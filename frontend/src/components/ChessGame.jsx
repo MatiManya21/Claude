@@ -77,7 +77,7 @@ function WinProbBar({ wpWhite, wpBlack }) {
 // ---------------------------------------------------------------------------
 // Analysis panel
 // ---------------------------------------------------------------------------
-function AnalysisPanel({ analysis, turn, showBestMove, onToggleBestMove, gameOver, result }) {
+function AnalysisPanel({ analysis, explanation, turn, showBestMove, onToggleBestMove, gameOver, result }) {
   if (!analysis) return null;
 
   const { best_move_san, best_move_uci, evaluation, mate_in, win_probability_white, win_probability_black, candidates, engine } = analysis;
@@ -140,7 +140,7 @@ function AnalysisPanel({ analysis, turn, showBestMove, onToggleBestMove, gameOve
       {/* Top candidates */}
       {candidates && candidates.length > 1 && (
         <div className="rounded-lg bg-dark-700 border border-dark-600 p-4">
-          <p className="text-xs text-gray-400 uppercase tracking-wide mb-2">Candidatas</p>
+          <p className="text-xs text-gray-400 uppercase tracking-wide mb-2">Jugadas candidatas</p>
           <div className="space-y-1.5">
             {candidates.map((c, i) => {
               const cp = c.evaluation;
@@ -159,6 +159,76 @@ function AnalysisPanel({ analysis, turn, showBestMove, onToggleBestMove, gameOve
           </div>
         </div>
       )}
+
+      {/* Educational explanation */}
+      <ExplanationPanel explanation={explanation} />
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Concept type → color mapping
+// ---------------------------------------------------------------------------
+const CONCEPT_COLORS = {
+  mate:         { bg: "bg-red-900/40",    border: "border-red-600",    text: "text-red-300"    },
+  mate_threat:  { bg: "bg-red-900/30",    border: "border-red-700",    text: "text-red-400"    },
+  check:        { bg: "bg-orange-900/30", border: "border-orange-600", text: "text-orange-300" },
+  material:     { bg: "bg-green-900/30",  border: "border-green-600",  text: "text-green-300"  },
+  fork:         { bg: "bg-yellow-900/30", border: "border-yellow-600", text: "text-yellow-300" },
+  attack:       { bg: "bg-yellow-900/20", border: "border-yellow-700", text: "text-yellow-400" },
+  sacrifice:    { bg: "bg-purple-900/30", border: "border-purple-600", text: "text-purple-300" },
+  exchange:     { bg: "bg-blue-900/20",   border: "border-blue-700",   text: "text-blue-400"   },
+  pin:          { bg: "bg-cyan-900/30",   border: "border-cyan-600",   text: "text-cyan-300"   },
+  discovered:   { bg: "bg-pink-900/30",   border: "border-pink-600",   text: "text-pink-300"   },
+  castling:     { bg: "bg-indigo-900/30", border: "border-indigo-600", text: "text-indigo-300" },
+  development:  { bg: "bg-teal-900/30",   border: "border-teal-600",   text: "text-teal-300"   },
+  center:       { bg: "bg-slate-700/40",  border: "border-slate-500",  text: "text-slate-300"  },
+  open_file:    { bg: "bg-sky-900/30",    border: "border-sky-600",    text: "text-sky-300"    },
+  semi_open:    { bg: "bg-sky-900/20",    border: "border-sky-700",    text: "text-sky-400"    },
+  passed_pawn:  { bg: "bg-lime-900/30",   border: "border-lime-600",   text: "text-lime-300"   },
+  promotion:    { bg: "bg-yellow-900/40", border: "border-yellow-500", text: "text-yellow-200" },
+  positional:   { bg: "bg-dark-700",      border: "border-dark-500",   text: "text-gray-300"   },
+};
+
+// ---------------------------------------------------------------------------
+// Explanation panel
+// ---------------------------------------------------------------------------
+function ExplanationPanel({ explanation }) {
+  if (!explanation || !explanation.concepts?.length) return null;
+
+  return (
+    <div className="rounded-lg bg-dark-700 border border-dark-600 p-4 space-y-3">
+      {/* Header */}
+      <div className="flex items-center gap-2">
+        <span className="text-base">🎓</span>
+        <p className="text-xs text-gray-400 uppercase tracking-wide font-semibold">
+          ¿Por qué esta jugada?
+        </p>
+      </div>
+
+      {/* Headline */}
+      <p className="text-sm font-semibold text-gray-100">{explanation.headline}</p>
+
+      {/* Concepts */}
+      <div className="space-y-2.5">
+        {explanation.concepts.map((c, i) => {
+          const palette = CONCEPT_COLORS[c.type] ?? CONCEPT_COLORS.positional;
+          return (
+            <div
+              key={i}
+              className={`rounded-lg border px-3 py-2.5 ${palette.bg} ${palette.border}`}
+            >
+              <div className="flex items-center gap-1.5 mb-1">
+                <span className="text-sm leading-none">{c.icon}</span>
+                <span className={`text-xs font-bold uppercase tracking-wide ${palette.text}`}>
+                  {c.label}
+                </span>
+              </div>
+              <p className="text-xs text-gray-300 leading-relaxed">{c.text}</p>
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 }
@@ -533,6 +603,7 @@ export default function ChessGame() {
         <div className="flex-1 min-w-0 space-y-4">
           <AnalysisPanel
             analysis={analysis}
+            explanation={gameState?.explanation}
             turn={turn}
             showBestMove={showBestMove}
             onToggleBestMove={() => setShowBestMove((v) => !v)}
